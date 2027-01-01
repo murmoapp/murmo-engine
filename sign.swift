@@ -8,7 +8,7 @@ struct Payload: Encodable {
     let tag: String
     let sha256: String
     let size: Int
-    let platform = "macos-arm64"
+    let platform: String
     let protocolVersion = 1
 }
 
@@ -67,7 +67,8 @@ func sign() throws {
         sha: sha,
         tag: "engine-\(sequence)",
         sha256: hasher.finalize().map { String(format: "%02x", $0) }.joined(),
-        size: size
+        size: size,
+        platform: URL(fileURLWithPath: arguments[1]).lastPathComponent == "murmo-engine.exe" ? "windows-x64" : "macos-arm64"
     ))
     let signature = try privateKey.signature(for: payload)
     let manifest = try encoder.encode(Manifest(payload: payload, signature: signature))

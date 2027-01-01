@@ -143,5 +143,9 @@ if ! /usr/bin/say -v Samantha -o "$work/speech.aiff" "$phrase" || [[ ! -s "$work
 fi
 /usr/bin/afconvert -f WAVE -d LEF32@16000 -c 1 "$work/speech.aiff" "$work/speech.wav"
 python3 tests/smoke.py "$binary" "$work/models" "$work/speech.wav"
+# Hand the same vetted tree and fixtures to the native Windows runner.
+if [[ ${MURMO_WINDOWS_INPUT:-} == 1 ]]; then
+    tar -C "$work" -czf out/windows-input.tar.gz project models speech.wav
+fi
 mv -f "$binary" out/murmo-engine
 printf 'Built and tested out/murmo-engine from tinyASR %s\n' "$revision"

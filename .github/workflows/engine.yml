@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
+    inputs:
+      backfill_windows:
+        description: Add Windows assets to the current engine release without replacing its macOS assets
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -29,6 +34,7 @@ jobs:
     outputs:
       sha: ${{ steps.upstream.outputs.sha }}
       previous_tag: ${{ steps.upstream.outputs.previous_tag }}
+      backfill_tag: ${{ steps.upstream.outputs.backfill_tag }}
       should_build: ${{ steps.upstream.outputs.should_build }}
     steps:
       - name: Resolve and compare upstream revision
@@ -36,10 +42,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BACKFILL_WINDOWS: ${{ inputs.backfill_windows || false }}
         run: |
-          sha=$(gh api "repos/$UPSTREAM_REPOSITORY/branches/main" --jq '.commit.sha')
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-
           releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
           previous=$(jq -c "$PUBLISHED_ENGINE_RELEASE" <<< "$releases")
           previous_tag=$(jq -r '.tag_name // ""' <<< "$previous")
@@ -51,12 +55,41 @@ jobs:
               echo "::error::The last published engine release has an invalid upstream SHA."
               exit 1
             fi
+            if [[ "$BACKFILL_WINDOWS" == true ]]; then
+              latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+              [[ "$latest_tag" == "$previous_tag" ]] || {
+                echo "::error::The latest release is not the highest engine sequence."
+                exit 1
+              }
+              if jq -e 'any(.assets[]; .name == "windows.json")' <<< "$previous" >/dev/null; then
+                jq -e 'any(.assets[]; .name == "murmo-engine.exe")' <<< "$previous" >/dev/null || {
+                  echo "::error::The Windows manifest is published but its signed executable is missing."
+                  exit 1
+                }
+                echo "Windows assets are already published."
+                exit 0
+              fi
+              {
+                echo "sha=$base"
+                echo "previous_tag=$previous_tag"
+                echo "backfill_tag=$previous_tag"
+                echo "should_build=true"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             previous_sequence=$(jq -r '.sequence' <<< "$previous")
             if (( GITHUB_RUN_NUMBER <= previous_sequence )); then
               echo "An engine with this sequence or a later sequence is already published."
               exit 0
             fi
           fi
+          if [[ "$BACKFILL_WINDOWS" == true ]]; then
+            echo "::error::There is no engine release to backfill."
+            exit 1
+          fi
+
+          sha=$(gh api "repos/$UPSTREAM_REPOSITORY/branches/main" --jq '.commit.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
 
           if [[ "$base" == "$sha" ]]; then
             if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
@@ -85,6 +118,7 @@ jobs:
       contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      input_id: ${{ steps.input.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -98,7 +132,14 @@ jobs:
           [[ "$(uname -m)" == arm64 ]]
           rustup toolchain install stable --profile minimal
           rustc --edition=2024 --version
-          bash build-engine.sh "$SHA"
+          MURMO_WINDOWS_INPUT=1 bash build-engine.sh "$SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: input
+        with:
+          name: windows-input-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/windows-input.tar.gz
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         id: upload
         with:
@@ -107,8 +148,40 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  windows:
+    needs: build
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.build.outputs.input_id }}
+          merge-multiple: true
+      - name: Build and test Windows x64
+        shell: pwsh
+        run: |
+          tar -xzf windows-input.tar.gz
+          if ($LASTEXITCODE) { exit 1 }
+          cargo +stable build --release --locked --manifest-path project/Cargo.toml --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item project/target/x86_64-pc-windows-msvc/release/murmo-engine.exe .
+          python tests/smoke.py ./murmo-engine.exe models speech.wav
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: upload
+        with:
+          name: windows-engine-${{ github.run_id }}-${{ github.run_attempt }}
+          path: murmo-engine.exe
+          if-no-files-found: error
+          retention-days: 1
+
   publish:
-    needs: [resolve, build]
+    needs: [resolve, build, windows]
     if: github.ref == 'refs/heads/main'
     runs-on: macos-26
     permissions:
@@ -119,7 +192,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          artifact-ids: ${{ needs.build.outputs.artifact_id }},${{ needs.windows.outputs.artifact_id }}
           path: ${{ runner.temp }}/engine-release
           merge-multiple: true
       - name: Sign the engine manifest
@@ -127,19 +200,41 @@ jobs:
         env:
           SHA: ${{ needs.resolve.outputs.sha }}
           MURMO_ENGINE_SIGNING_KEY: ${{ secrets.MURMO_ENGINE_SIGNING_KEY }}
+          BACKFILL_TAG: ${{ needs.resolve.outputs.backfill_tag }}
         run: |
-          binary="$RUNNER_TEMP/engine-release/murmo-engine"
-          [[ -f "$binary" && ! -L "$binary" ]]
-          swift sign.swift "$binary" "$SHA" "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/engine-release/manifest.json"
+          sequence="$GITHUB_RUN_NUMBER"
+          if [[ -n "$BACKFILL_TAG" ]]; then
+            [[ "$BACKFILL_TAG" =~ ^engine-[1-9][0-9]*$ ]]
+            sequence=${BACKFILL_TAG#engine-}
+          else
+            binary="$RUNNER_TEMP/engine-release/murmo-engine"
+            [[ -f "$binary" && ! -L "$binary" ]]
+            swift sign.swift "$binary" "$SHA" "$sequence" "$RUNNER_TEMP/engine-release/manifest.json"
+          fi
+          windows="$RUNNER_TEMP/engine-release/murmo-engine.exe"
+          [[ -f "$windows" && ! -L "$windows" ]]
+          swift sign.swift "$windows" "$SHA" "$sequence" "$RUNNER_TEMP/engine-release/windows.json"
       - name: Publish the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.resolve.outputs.sha }}
           PREVIOUS_TAG: ${{ needs.resolve.outputs.previous_tag }}
+          BACKFILL_TAG: ${{ needs.resolve.outputs.backfill_tag }}
         run: |
           releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
-          latest_tag=$(jq -r "$PUBLISHED_ENGINE_RELEASE | .tag_name // \"\"" <<< "$releases")
+          previous=$(jq -c "$PUBLISHED_ENGINE_RELEASE" <<< "$releases")
+          latest_tag=$(jq -r '.tag_name // ""' <<< "$previous")
+          assets="$RUNNER_TEMP/engine-release"
+          if [[ -n "$BACKFILL_TAG" ]]; then
+            [[ "$latest_tag" == "$BACKFILL_TAG" ]]
+            [[ $(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name') == "$BACKFILL_TAG" ]]
+            jq -e --arg notes "Upstream SHA: $SHA" '.body == $notes and (.immutable != true)' <<< "$previous" >/dev/null
+            jq -e 'all(.assets[]; .name != "windows.json")' <<< "$previous" >/dev/null
+            gh release upload "$BACKFILL_TAG" "$assets/murmo-engine.exe" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release upload "$BACKFILL_TAG" "$assets/windows.json" --repo "$GITHUB_REPOSITORY"
+            exit 0
+          fi
           tag="engine-$GITHUB_RUN_NUMBER"
           if [[ "$latest_tag" == "$tag" ]]; then
             echo "$tag is already published."
@@ -151,7 +246,6 @@ jobs:
           fi
 
           notes="Upstream SHA: $SHA"
-          assets="$RUNNER_TEMP/engine-release"
           existing=$(jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | .[0]' <<< "$releases")
           if [[ "$existing" == null ]]; then
             gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
@@ -162,6 +256,6 @@ jobs:
             exit 1
           fi
 
-          gh release upload "$tag" "$assets/murmo-engine" "$assets/manifest.json" \
+          gh release upload "$tag" "$assets/murmo-engine.exe" "$assets/windows.json" "$assets/murmo-engine" "$assets/manifest.json" \
             --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest

@@ -1,6 +1,6 @@
 # Murmo engine
 
-Standalone tinyASR worker for Murmo on Apple Silicon, macOS 14 or later. The application supplies the models and sandbox profile.
+Standalone tinyASR worker for Murmo on Apple Silicon macOS 14+ and Windows 11 x64. The application supplies the models. The sandbox profile applies to macOS.
 
 ## Release process
 
@@ -13,3 +13,7 @@ The build job tests the worker against the bundled model catalog. A separate job
 ## Local build
 
 On an Apple Silicon Mac with Command Line Tools, Git, stable Rust via rustup and Python 3, run `bash build-engine.sh <40-character-upstream-commit>`. The script uses Git to fetch the requested source revision and pinned test models and writes `out/murmo-engine`. No release key is needed for testing.
+
+With MURMO_WINDOWS_INPUT=1 the macOS job also exports the vetted source tree, models and speech fixture. A Windows runner builds and tests that same revision. The signing job adds windows.json and murmo-engine.exe to the release. Both manifests use the same sequence and key, with distinct platform identifiers. A failure on either platform blocks publication.
+
+To supply Windows assets for a current macOS-only engine release, dispatch **Publish Murmo engine** with **backfill_windows** enabled. This builds the revision named by the existing release, signs the Windows manifest with that release's sequence, and uploads the Windows executable before its manifest.
