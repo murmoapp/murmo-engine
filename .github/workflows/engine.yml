@@ -80,7 +80,7 @@ jobs:
   build:
     needs: resolve
     if: github.ref == 'refs/heads/main' && needs.resolve.outputs.should_build == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: read
     outputs:
@@ -110,7 +110,7 @@ jobs:
   publish:
     needs: [resolve, build]
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: write
     steps:
