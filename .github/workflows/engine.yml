@@ -1,0 +1,167 @@
+name: Publish Murmo engine
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: engine-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: dkaraush/tinyasr
+  BUNDLED_UPSTREAM_SHA: caecfc07cc1ebc5cc13337642ae7641c56455a6d
+  PUBLISHED_ENGINE_RELEASE: >-
+    [.[][] | select(.draft == false and .prerelease == false)
+    | select(.tag_name | test("^engine-[1-9][0-9]*$"))
+    | . + {sequence: (.tag_name | ltrimstr("engine-") | tonumber)}]
+    | max_by(.sequence)
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.upstream.outputs.sha }}
+      previous_tag: ${{ steps.upstream.outputs.previous_tag }}
+      should_build: ${{ steps.upstream.outputs.should_build }}
+    steps:
+      - name: Resolve and compare upstream revision
+        id: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(gh api "repos/$UPSTREAM_REPOSITORY/branches/main" --jq '.commit.sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          previous=$(jq -c "$PUBLISHED_ENGINE_RELEASE" <<< "$releases")
+          previous_tag=$(jq -r '.tag_name // ""' <<< "$previous")
+          base="$BUNDLED_UPSTREAM_SHA"
+          if [[ -n "$previous_tag" ]]; then
+            base=$(jq -r '.body // ""' <<< "$previous")
+            base=${base#Upstream SHA: }
+            if [[ ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::The last published engine release has an invalid upstream SHA."
+              exit 1
+            fi
+            previous_sequence=$(jq -r '.sequence' <<< "$previous")
+            if (( GITHUB_RUN_NUMBER <= previous_sequence )); then
+              echo "An engine with this sequence or a later sequence is already published."
+              exit 0
+            fi
+          fi
+
+          if [[ "$base" == "$sha" ]]; then
+            if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
+              echo "Upstream is unchanged."
+              exit 0
+            fi
+          else
+            comparison=$(gh api "repos/$UPSTREAM_REPOSITORY/compare/$base...$sha")
+            if ! jq -e '.status == "ahead" and .ahead_by > 0 and .behind_by == 0' <<< "$comparison" > /dev/null; then
+              echo "::error::The current upstream SHA is not a descendant of the engine baseline."
+              exit 1
+            fi
+          fi
+
+          {
+            echo "sha=$sha"
+            echo "previous_tag=$previous_tag"
+            echo "should_build=true"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: github.ref == 'refs/heads/main' && needs.resolve.outputs.should_build == 'true'
+    runs-on: macos-15
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and test the arm64 engine
+        shell: bash
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          RUSTUP_TOOLCHAIN: stable
+        run: |
+          [[ "$(uname -m)" == arm64 ]]
+          rustup toolchain install stable --profile minimal
+          rustc --edition=2024 --version
+          bash build-engine.sh "$SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        id: upload
+        with:
+          name: murmo-engine-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/murmo-engine
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [resolve, build]
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: ${{ runner.temp }}/engine-release
+          merge-multiple: true
+      - name: Sign the engine manifest
+        shell: bash
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+          MURMO_ENGINE_SIGNING_KEY: ${{ secrets.MURMO_ENGINE_SIGNING_KEY }}
+        run: |
+          binary="$RUNNER_TEMP/engine-release/murmo-engine"
+          [[ -f "$binary" && ! -L "$binary" ]]
+          swift sign.swift "$binary" "$SHA" "$GITHUB_RUN_NUMBER" "$RUNNER_TEMP/engine-release/manifest.json"
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          PREVIOUS_TAG: ${{ needs.resolve.outputs.previous_tag }}
+        run: |
+          releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          latest_tag=$(jq -r "$PUBLISHED_ENGINE_RELEASE | .tag_name // \"\"" <<< "$releases")
+          tag="engine-$GITHUB_RUN_NUMBER"
+          if [[ "$latest_tag" == "$tag" ]]; then
+            echo "$tag is already published."
+            exit 0
+          fi
+          if [[ "$latest_tag" != "$PREVIOUS_TAG" ]]; then
+            echo "::error::The published engine changed after resolving upstream. Run the workflow again."
+            exit 1
+          fi
+
+          notes="Upstream SHA: $SHA"
+          assets="$RUNNER_TEMP/engine-release"
+          existing=$(jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | .[0]' <<< "$releases")
+          if [[ "$existing" == null ]]; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "$tag" --notes "$notes" --draft
+          elif ! jq -e --arg notes "$notes" --arg commit "$GITHUB_SHA" \
+              '.draft and .body == $notes and .target_commitish == $commit' <<< "$existing" > /dev/null; then
+            echo "::error::An unexpected release already uses $tag."
+            exit 1
+          fi
+
+          gh release upload "$tag" "$assets/murmo-engine" "$assets/manifest.json" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
