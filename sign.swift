@@ -54,6 +54,7 @@ func sign() throws {
     while let chunk = try binary.read(upToCount: 1024 * 1024), !chunk.isEmpty {
         hasher.update(data: chunk)
         size += chunk.count
+        guard size <= 32 * 1024 * 1024 else { fail("Engine exceeds the 32 MiB client limit.") }
     }
     guard size > 0 else {
         fail("The engine binary is empty.")

@@ -12,4 +12,4 @@ The build job tests the worker against the bundled model catalog. A separate job
 
 ## Local build
 
-On an Apple Silicon Mac with Command Line Tools, stable Rust via rustup and Python 3, run `bash build-engine.sh <40-character-upstream-commit>`. The script downloads the source and test models and writes `out/murmo-engine`. No release key is needed for testing.
+On an Apple Silicon Mac with Command Line Tools, Git, stable Rust via rustup and Python 3, run `bash build-engine.sh <40-character-upstream-commit>`. The script uses Git to fetch the requested source revision and pinned test models and writes `out/murmo-engine`. No release key is needed for testing.

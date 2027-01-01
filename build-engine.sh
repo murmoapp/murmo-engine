@@ -6,10 +6,11 @@ fail() {
     exit 1
 }
 
-fetch() {
-    curl -q --fail --silent --show-error --proto '=https' \
-        --retry 3 --connect-timeout 15 --max-time 180 --max-filesize "$3" \
-        --output "$2" "$1"
+extract_blob() {
+    local size
+    size=$(git -C "$upstream" cat-file -s "$1") || fail "Missing upstream object: $1"
+    [[ $size -le $3 ]] || fail "Upstream file exceeds $3 bytes: ${2##*/}"
+    git -C "$upstream" cat-file blob "$1" > "$2"
 }
 
 verify_sha256() {
@@ -23,8 +24,7 @@ verify_sha256() {
 revision=$(printf '%s' "$1" | tr 'A-F' 'a-f')
 pinned=caecfc07cc1ebc5cc13337642ae7641c56455a6d
 catalog_hash=2cf080fdd6d423e5cdc5157011698ef38c91cb3d7e2e538a9ed0c042746828af
-repo=dkaraush/tinyasr
-raw="https://raw.githubusercontent.com/$repo"
+repo=https://github.com/dkaraush/tinyasr.git
 
 cd -P -- "$(dirname -- "$0")"
 mkdir -p out
@@ -33,10 +33,20 @@ trap 'rm -rf -- "$work"' EXIT
 
 project="$work/project"
 dependency="$project/.build/tinyasr"
+upstream="$work/upstream"
 mkdir -p "$dependency/src"
 cp -R Cargo.toml Cargo.lock src "$project/"
 
-fetch "$raw/$revision/models.json" "$dependency/models.json" 1048576
+git init -q --bare --object-format=sha1 "$upstream"
+git -C "$upstream" remote add origin "$repo"
+git -C "$upstream" config remote.origin.promisor true
+git -C "$upstream" fetch --no-tags --depth=1 --filter=blob:none origin "$revision" "$pinned"
+for commit in "$revision" "$pinned"; do
+    [[ $(git -C "$upstream" cat-file -t "$commit") == commit ]] ||
+        fail "Expected an upstream commit: $commit"
+done
+
+extract_blob "$revision:models.json" "$dependency/models.json" 1048576
 verify_sha256 "$dependency/models.json" "$catalog_hash"
 
 # The trusted manifest keeps upstream build scripts and dependency changes out of the build.
@@ -54,28 +64,29 @@ std = []
 c-api = []
 MANIFEST
 
-fetch "https://api.github.com/repos/$repo/git/trees/$revision?recursive=1" "$work/tree.json" 10485760
-python3 - "$work/tree.json" > "$work/sources" <<'PY'
-import json
+git -C "$upstream" ls-tree -rz --full-tree "$revision" -- src/ > "$work/tree"
+python3 - "$work/tree" > "$work/sources" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-tree = json.loads(Path(sys.argv[1]).read_bytes())
-if tree["truncated"] is not False:
-    sys.exit("Incomplete upstream source tree")
+with Path(sys.argv[1]).open("rb") as tree_file:
+    tree = tree_file.read(10485760 + 1)
+if len(tree) > 10485760:
+    sys.exit("Upstream source tree exceeds 10 MiB")
 
 # These modules are gated out with std enabled, the C API disabled, and only the library built.
 unused = {"src/ffi.rs", "src/lid/ffi.rs", "src/no_std_runtime.rs"}
 seen = set()
-for entry in tree["tree"]:
-    path = entry["path"]
+for entry in tree.split(b"\0")[:-1]:
+    metadata, path_bytes = entry.split(b"\t", 1)
+    mode, kind, oid = metadata.decode("ascii").split()
+    path = path_bytes.decode("utf-8", errors="surrogateescape")
     if not path.startswith("src/") or not path.endswith(".rs") or path in unused:
         continue
-    oid = entry["sha"]
     if (
-        entry["type"] != "blob"
-        or entry["mode"] not in {"100644", "100755"}
+        kind != "blob"
+        or mode not in {"100644", "100755"}
         or not re.fullmatch(r"src/(?:[A-Za-z0-9_][A-Za-z0-9_-]*/)*[A-Za-z0-9_][A-Za-z0-9_-]*\.rs", path)
         or not re.fullmatch(r"[a-f0-9]{40}", oid)
         or path.lower() in seen
@@ -91,7 +102,7 @@ PY
 while read -r expected path; do
     destination="$dependency/$path"
     mkdir -p "${destination%/*}"
-    fetch "$raw/$revision/$path" "$destination" 10485760
+    extract_blob "$expected" "$destination" 10485760
     actual=$(GIT_DIR="$work/no-git" git hash-object --no-filters --stdin < "$destination")
     [[ $actual == "$expected" ]] || fail "Blob hash mismatch for $path"
 done < "$work/sources"
@@ -117,7 +128,7 @@ codesign --verify --strict "$binary"
 # Test with the models already deployed by the app.
 mkdir "$work/models"
 while read -r expected model; do
-    fetch "$raw/$pinned/models/$model" "$work/models/$model" 52428800
+    extract_blob "$pinned:models/$model" "$work/models/$model" 52428800
     verify_sha256 "$work/models/$model" "$expected"
 done <<'MODELS'
 633afa5ce0d5f8395bf340c40d74135e8c688e9039d7a29b2f3793ceb1fe55a9  bg-sr-hr-bs-sl-mk.tzf.gz
